@@ -1,0 +1,174 @@
+#!/usr/bin/env bash
+# man-me: name=todo
+# man-me: category=Tasks
+# man-me: usage=todo [TUXEDO COMMAND ...]
+# man-me: description=Open or update the current working directory's todo.txt through Tuxedo with serialized agent writes.
+# man-me: tags=todo tasks todo.txt tuxedo agents tui
+
+set -euo pipefail
+umask 077
+
+TODO_DIR="$PWD"
+TODO_FILE="$TODO_DIR/todo.txt"
+DONE_FILE="$TODO_DIR/done.txt"
+TODO_AGENT_LOCK="$TODO_DIR/.agent-write-lock"
+TODO_AGENT_LOCK_HELD=false
+TODO_AGENT_INIT_MARKER=""
+TODO_AGENT_PID_TEMP=""
+TODO_MALFORMED_LOCK_OBSERVATIONS=0
+TODO_AGENT_STALE_COUNTER=0
+
+export TODO_DIR TODO_FILE DONE_FILE
+
+ensure_task_store() {
+  touch "$TODO_FILE" "$DONE_FILE"
+  chmod 600 "$TODO_FILE" "$DONE_FILE"
+}
+
+release_agent_lock() {
+  if [[ "$TODO_AGENT_LOCK_HELD" == true ]]; then
+    local owner_pid=""
+
+    [[ -z "$TODO_AGENT_PID_TEMP" ]] || rm -f "$TODO_AGENT_PID_TEMP"
+    [[ -z "$TODO_AGENT_INIT_MARKER" ]] || rmdir "$TODO_AGENT_INIT_MARKER" 2>/dev/null || true
+
+    if [[ -r "$TODO_AGENT_LOCK/pid" ]]; then
+      IFS= read -r owner_pid < "$TODO_AGENT_LOCK/pid" || true
+    fi
+    if [[ "$owner_pid" == "$$" ]]; then
+      rm -f "$TODO_AGENT_LOCK/pid"
+    fi
+    rmdir "$TODO_AGENT_LOCK" 2>/dev/null || true
+    TODO_AGENT_LOCK_HELD=false
+    TODO_AGENT_INIT_MARKER=""
+    TODO_AGENT_PID_TEMP=""
+  fi
+}
+
+lock_has_live_initializer() {
+  local initializer=""
+  local initializer_pid=""
+
+  for initializer in "$TODO_AGENT_LOCK"/.initializing.*; do
+    [[ -d "$initializer" && ! -L "$initializer" ]] || continue
+    initializer_pid="${initializer##*.}"
+    [[ "$initializer_pid" =~ ^[0-9]+$ ]] || continue
+    kill -0 "$initializer_pid" 2>/dev/null && return 0
+  done
+  return 1
+}
+
+quarantine_stale_agent_lock() {
+  local initializer=""
+  local pid_temp=""
+  local stale_lock=""
+
+  TODO_AGENT_STALE_COUNTER=$((TODO_AGENT_STALE_COUNTER + 1))
+  stale_lock="$TODO_AGENT_LOCK.stale.$$.${TODO_AGENT_STALE_COUNTER}"
+  if mv "$TODO_AGENT_LOCK" "$stale_lock" 2>/dev/null; then
+    if [[ -f "$stale_lock/pid" || -L "$stale_lock/pid" ]]; then
+      rm -f "$stale_lock/pid"
+    fi
+    for pid_temp in "$stale_lock"/.pid.*; do
+      [[ -f "$pid_temp" || -L "$pid_temp" ]] || continue
+      rm -f "$pid_temp"
+    done
+    for initializer in "$stale_lock"/.initializing.*; do
+      [[ -d "$initializer" && ! -L "$initializer" ]] || continue
+      rmdir "$initializer" 2>/dev/null || true
+    done
+    rmdir "$stale_lock" 2>/dev/null || true
+    TODO_MALFORMED_LOCK_OBSERVATIONS=0
+    return 0
+  fi
+  return 1
+}
+
+remove_stale_agent_lock() {
+  local malformed_grace="$1"
+  local owner_pid=""
+
+  [[ -d "$TODO_AGENT_LOCK" && ! -L "$TODO_AGENT_LOCK" ]] || return 1
+
+  if lock_has_live_initializer; then
+    TODO_MALFORMED_LOCK_OBSERVATIONS=0
+    return 1
+  fi
+
+  if [[ -r "$TODO_AGENT_LOCK/pid" ]]; then
+    IFS= read -r owner_pid < "$TODO_AGENT_LOCK/pid" || true
+  fi
+
+  if [[ "$owner_pid" =~ ^[0-9]+$ ]]; then
+    TODO_MALFORMED_LOCK_OBSERVATIONS=0
+    kill -0 "$owner_pid" 2>/dev/null && return 1
+    quarantine_stale_agent_lock
+    return
+  fi
+
+  TODO_MALFORMED_LOCK_OBSERVATIONS=$((TODO_MALFORMED_LOCK_OBSERVATIONS + 1))
+  if (( TODO_MALFORMED_LOCK_OBSERVATIONS >= malformed_grace )); then
+    quarantine_stale_agent_lock
+    return
+  fi
+  return 1
+}
+
+acquire_agent_lock() {
+  local attempt=0
+  local max_attempts="${TODO_LOCK_ATTEMPTS:-600}"
+  local malformed_grace="${TODO_LOCK_INIT_GRACE_ATTEMPTS:-20}"
+  local sleep_seconds="${TODO_LOCK_SLEEP_SECS:-0.05}"
+
+  if [[ ! "$max_attempts" =~ ^[1-9][0-9]*$ ]]; then
+    printf 'todo: TODO_LOCK_ATTEMPTS must be a positive integer.\n' >&2
+    return 1
+  fi
+  if [[ ! "$malformed_grace" =~ ^[1-9][0-9]*$ ]]; then
+    printf 'todo: TODO_LOCK_INIT_GRACE_ATTEMPTS must be a positive integer.\n' >&2
+    return 1
+  fi
+
+  while (( attempt < max_attempts )); do
+    if mkdir "$TODO_AGENT_LOCK" 2>/dev/null; then
+      TODO_AGENT_LOCK_HELD=true
+      TODO_AGENT_INIT_MARKER="$TODO_AGENT_LOCK/.initializing.$$"
+      mkdir "$TODO_AGENT_INIT_MARKER"
+      TODO_AGENT_PID_TEMP="$TODO_AGENT_LOCK/.pid.$$"
+      printf '%s\n' "$$" > "$TODO_AGENT_PID_TEMP"
+      mv "$TODO_AGENT_PID_TEMP" "$TODO_AGENT_LOCK/pid"
+      TODO_AGENT_PID_TEMP=""
+      rmdir "$TODO_AGENT_INIT_MARKER"
+      TODO_AGENT_INIT_MARKER=""
+      TODO_MALFORMED_LOCK_OBSERVATIONS=0
+      return 0
+    fi
+
+    if remove_stale_agent_lock "$malformed_grace"; then
+      continue
+    fi
+    sleep "$sleep_seconds"
+    attempt=$((attempt + 1))
+  done
+
+  printf 'todo: timed out waiting for the agent write lock: %s\n' "$TODO_AGENT_LOCK" >&2
+  return 1
+}
+
+main() {
+  ensure_task_store
+
+  if ! command -v tuxedo >/dev/null 2>&1; then
+    printf 'todo: tuxedo is required and must be available on PATH.\n' >&2
+    return 1
+  fi
+
+  trap release_agent_lock EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  acquire_agent_lock
+  command tuxedo "$@"
+}
+
+main "$@"

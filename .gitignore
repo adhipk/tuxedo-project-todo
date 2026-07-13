@@ -1,0 +1,3 @@
+.DS_Store
+.agent-write-lock/
+.agent-write-lock.stale.*
